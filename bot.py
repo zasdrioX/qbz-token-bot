@@ -123,15 +123,15 @@ async def bot_api_edit_message(
     http_client: httpx.AsyncClient,
     chat_id: str,
     message_id: int,
-    blocks: list,
+    rich_html: str,
     reply_markup: dict = None,
 ) -> None:
-    """Edit a message via Telegram Bot API 10.1+ rich_message (InputRichMessage blocks)."""
+    """Edit a message via Telegram Bot API 10.1+ rich_message (InputRichMessage HTML)."""
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText"
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
-        "rich_message": {"blocks": blocks},
+        "rich_message": {"html": rich_html},
         "link_preview_options": {"is_disabled": True},
     }
     if reply_markup is not None:
@@ -330,52 +330,30 @@ def build_token_entry(
     }
 
 
-def _bold_text(text: str) -> dict:
-    return {
-        "text": text,
-        "entities": [{"type": "bold", "offset": 0, "length": utf16_len(text)}],
-    }
-
-
-def _code_text(text: str) -> dict:
-    return {
-        "text": text,
-        "entities": [{"type": "code", "offset": 0, "length": utf16_len(text)}],
-    }
-
-
-def build_region_blocks(idx: int, cc: str, tokens: list) -> list:
+def format_region_html(idx: int, cc: str, tokens: list) -> str:
     flag = country_code_to_flag(cc)
-    blocks = [
-        {
-            "type": "buttons",
-            "buttons": [
-                {
-                    "text": {"text": f"{idx}. {cc} {flag}"},
-                    "callback_data": f"region_{cc}",
-                }
-            ],
-        }
-    ]
+    parts = [f"<h3><code>{idx}. {html.escape(cc, quote=False)} {flag}</code></h3>"]
 
     for t_idx, t in enumerate(tokens, 1):
-        blocks.append(
-            {
-                "type": "table",
-                "is_bordered": True,
-                "is_striped": True,
-                "caption": _bold_text(f"🔑 Token #{t_idx}"),
-                "cells": [
-                    [{"text": _bold_text("Token")}, {"text": _code_text(t["token"])}],
-                    [{"text": _bold_text("Status")}, {"text": {"text": format_table_status(t["status"])}}],
-                    [{"text": _bold_text("Expiry")}, {"text": {"text": str(t["expiry"])}}],
-                    [{"text": _bold_text("Added")}, {"text": {"text": t["added_on"]}}],
-                    [{"text": _bold_text("Timer")}, {"text": {"text": t["timer_text"]}}],
-                ],
-            }
+        token_esc = html.escape(t["token"], quote=False)
+        status_label = html.escape(format_table_status(t["status"]), quote=False)
+        expiry_label = html.escape(str(t["expiry"]), quote=False)
+        added_label = html.escape(t["added_on"], quote=False)
+        timer_label = html.escape(t["timer_text"], quote=False)
+        parts.append(
+            f"<h4>🔑 Token #{t_idx}</h4>\n"
+            "<table>"
+            "<tbody>"
+            f"<tr><th>Token</th><td><code>{token_esc}</code></td></tr>"
+            f"<tr><th>Status</th><td>{status_label}</td></tr>"
+            f"<tr><th>Expiry</th><td>{expiry_label}</td></tr>"
+            f"<tr><th>Added</th><td>{added_label}</td></tr>"
+            f"<tr><th>Timer</th><td>{timer_label}</td></tr>"
+            "</tbody>"
+            "</table>"
         )
 
-    return blocks
+    return "\n".join(parts)
 
 
 async def update_token_post(app: Client, purge_dead: bool = False, incoming_tokens: list = None) -> dict:
@@ -580,66 +558,36 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
         ]
         save_vault(vault)
 
-        blocks = [
-            {
-                "type": "heading",
-                "size": 1,
-                "text": {"text": title},
-            }
-        ]
+        output_parts = [f"<h1>{html.escape(title, quote=False)}</h1>\n"]
 
         region_idx = 1
         for cc, tokens in sorted(country_groups.items()):
             if not tokens:
                 continue
-            blocks.extend(build_region_blocks(region_idx, cc, tokens))
+            output_parts.append(format_region_html(region_idx, cc, tokens) + "\n")
             region_idx += 1
 
         last_checked_timestamp = format_ist_datetime(now_ts)
+        footer_html = (
+            "<hr>\n"
+            "<h3>⚙️ Required App Credentials</h3>\n"
+            "<p>• <b>User ID:</b> <code>14232934</code></p>\n"
+            "<p>• <b>app_id:</b> <code>312369995</code></p>\n"
+            "<p>• <b>app_secret:</b> <code>e79f8b9be485692b0e5f9dd895826368</code></p>\n"
+            "<hr>\n"
+            f"<p>☑️ <b>Last Checked:</b> <code>{last_checked_timestamp}</code></p>\n"
+            "<p><i>🔄 Auto-checked &amp; updated every hour</i></p>\n"
+            "<p>Enjoy! 😊🥂</p>"
+        )
+        output_parts.append(footer_html)
+        final_formatted_message = "\n".join(output_parts)
 
-        def _labeled_code(label: str, value: str) -> dict:
-            full = f"{label}{value}"
-            return {
-                "type": "paragraph",
-                "text": {
-                    "text": full,
-                    "entities": [
-                        {"type": "bold", "offset": 0, "length": utf16_len(label)},
-                        {"type": "code", "offset": utf16_len(label), "length": utf16_len(value)},
-                    ],
-                },
-            }
-
-        blocks.extend([
-            {"type": "divider"},
-            {"type": "heading", "size": 3, "text": {"text": "⚙️ Required App Credentials"}},
-            _labeled_code("• User ID: ", "14232934"),
-            _labeled_code("• app_id: ", "312369995"),
-            _labeled_code("• app_secret: ", "e79f8b9be485692b0e5f9dd895826368"),
-            {"type": "divider"},
-            _labeled_code("☑️ Last Checked: ", last_checked_timestamp),
-            {
-                "type": "paragraph",
-                "text": {
-                    "text": "🔄 Auto-checked & updated every hour",
-                    "entities": [
-                        {
-                            "type": "italic",
-                            "offset": 0,
-                            "length": utf16_len("🔄 Auto-checked & updated every hour"),
-                        }
-                    ],
-                },
-            },
-            {"type": "paragraph", "text": {"text": "Enjoy! 😊🥂"}},
-        ])
-
-        print("[*] Updating channel message via Telegram Bot API (rich_message blocks)...")
+        print("[*] Updating channel message via Telegram Bot API (rich_message HTML)...")
         await bot_api_edit_message(
             http_client=http_client,
             chat_id=f"@{CHANNEL_USERNAME}",
             message_id=MESSAGE_ID,
-            blocks=blocks,
+            rich_html=final_formatted_message,
             reply_markup=get_bot_api_keyboard(),
         )
         print(f"[+] Channel post successfully updated at {last_checked_timestamp}!")
