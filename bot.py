@@ -117,16 +117,15 @@ async def bot_api_edit_message(
     http_client: httpx.AsyncClient,
     chat_id: str,
     message_id: int,
-    text: str,
+    rich_html: str,
     reply_markup: dict = None,
 ) -> None:
-    """Edit a message via the latest Telegram Bot API HTTP endpoint for full rich-text support."""
+    """Edit a message via Telegram Bot API 10.1+ rich_message (InputRichMessage) for native headings & tables."""
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText"
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
-        "text": text,
-        "parse_mode": "HTML",
+        "rich_message": {"html": rich_html},
         "link_preview_options": {"is_disabled": True},
     }
     if reply_markup is not None:
@@ -327,28 +326,40 @@ def build_token_entry(
 
 def format_region_block(idx: int, cc: str, tokens: list) -> str:
     flag = country_code_to_flag(cc)
-    header = f"<b>{idx}. {html.escape(cc, quote=False)} {flag}</b>"
-    token_blocks = []
+    parts = [f"<h3>{idx}. {html.escape(cc, quote=False)} {flag}</h3>"]
+
+    for t_idx, t in enumerate(tokens, 1):
+        parts.append(
+            f"<h4>🔑 Token #{t_idx}</h4>\n"
+            f"<blockquote><code>{html.escape(t['token'], quote=False)}</code></blockquote>"
+        )
+
+    rows = []
     for t_idx, t in enumerate(tokens, 1):
         status_label = html.escape(format_table_status(t["status"]), quote=False)
         expiry_label = html.escape(str(t["expiry"]), quote=False)
         added_label = html.escape(t["added_on"], quote=False)
         timer_label = html.escape(t["timer_text"], quote=False)
-        table = (
-            "<pre>"
-            f"Status │ {status_label}\n"
-            f"Expiry │ {expiry_label}\n"
-            f"Added  │ {added_label}\n"
-            f"Timer  │ {timer_label}"
-            "</pre>"
+        rows.append(
+            f"<tr>"
+            f"<td><b>#{t_idx}</b></td>"
+            f"<td>{status_label}</td>"
+            f"<td>{expiry_label}</td>"
+            f"<td>{added_label}</td>"
+            f"<td>{timer_label}</td>"
+            f"</tr>"
         )
-        token_blocks.append(
-            f"<b>🔑 Token #{t_idx}</b>\n"
-            f"<code>{html.escape(t['token'], quote=False)}</code>\n"
-            f"{table}"
-        )
-    inner = "\n\n".join(token_blocks)
-    return f"{header}\n<blockquote>{inner}</blockquote>"
+
+    table_html = (
+        "<table>"
+        "<thead><tr>"
+        "<th>#</th><th>Status</th><th>Expiry</th><th>Added</th><th>Timer</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody>"
+        "</table>"
+    )
+    parts.append(table_html)
+    return "\n".join(parts)
 
 
 async def update_token_post(app: Client, purge_dead: bool = False, incoming_tokens: list = None) -> dict:
@@ -521,7 +532,7 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
         vault["history"] = history
         save_vault(vault)
 
-        output_parts = [f"<b>{html.escape(title, quote=False)}</b>\n"]
+        output_parts = [f"<h2>{html.escape(title, quote=False)}</h2>\n"]
 
         region_idx = 1
         for cc, tokens in sorted(country_groups.items()):
@@ -546,15 +557,15 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
             "</blockquote>"
         )
 
-        output_parts.append(f"{app_keys_block}\n{status_footer_block}\n\nEnjoy! 😊🥂")
+        output_parts.append(f"{app_keys_block}\n{status_footer_block}\n\n<p>Enjoy! 😊🥂</p>")
         final_formatted_message = "\n".join(output_parts)
 
-        print("[*] Updating channel message via Telegram Bot API...")
+        print("[*] Updating channel message via Telegram Bot API (rich_message)...")
         await bot_api_edit_message(
             http_client=http_client,
             chat_id=f"@{CHANNEL_USERNAME}",
             message_id=MESSAGE_ID,
-            text=final_formatted_message,
+            rich_html=final_formatted_message,
             reply_markup=get_bot_api_keyboard(),
         )
         print(f"[+] Channel post successfully updated at {last_checked_timestamp}!")
