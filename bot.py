@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import os
 import re
+import html
 import json
 import time
 import asyncio
@@ -78,15 +81,65 @@ vault = load_vault()
 
 # ---------------- Utilities & Formatters ----------------
 
-def get_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
+def get_bot_api_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
             [
-                InlineKeyboardButton("🔄 Re-check Tokens", callback_data="recheck_tokens"),
-                InlineKeyboardButton("🧹 Purge Dead Tokens", callback_data="purge_dead_tokens"),
+                {"text": "🔄 Re-check Tokens", "callback_data": "recheck_tokens"},
+                {"text": "🧹 Purge Dead Tokens", "callback_data": "purge_dead_tokens"},
             ]
         ]
-    )
+    }
+
+
+def format_ist_datetime(ts: float) -> str:
+    """Format a Unix timestamp in IST like '15 Dec 2026 03:25 pm IST'."""
+    dt = datetime.fromtimestamp(ts, IST)
+    date_part = dt.strftime("%d %b %Y")
+    time_part = dt.strftime("%I:%M %p").lower()
+    return f"{date_part} {time_part} IST"
+
+
+def format_table_status(status: str) -> str:
+    """Map internal status strings to clean table-friendly labels."""
+    mapping = {
+        "✅ [ACTIVE - Studio]": "✅ Active (Studio)",
+        "🚫 [BLOCKED]": "🚫 Blocked",
+        "❌ [INVALID]": "❌ Invalid",
+        "⚠️ [EXPIRED]": "⚠️ Expired",
+        "⚪ [FREE TIER]": "⚪ Free Tier",
+        "⚠️ [CHECK FAILED]": "⚠️ Check Failed",
+    }
+    return mapping.get(status, status)
+
+
+async def bot_api_edit_message(
+    http_client: httpx.AsyncClient,
+    chat_id: str,
+    message_id: int,
+    text: str,
+    reply_markup: dict = None,
+) -> None:
+    """Edit a message via the latest Telegram Bot API HTTP endpoint for full rich-text support."""
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText"
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": True},
+    }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+
+    resp = await http_client.post(url, json=payload, timeout=20)
+    data = resp.json() if resp.text else {}
+    if not data.get("ok"):
+        desc = data.get("description", f"HTTP {resp.status_code}")
+        if "message is not modified" in desc.lower():
+            print("[*] Channel post unchanged (message is not modified).")
+            return
+        raise RuntimeError(f"Telegram Bot API error: {desc}")
 
 
 def country_code_to_flag(country_code: str) -> str:
@@ -132,13 +185,11 @@ def format_duration(seconds: float) -> str:
     hours = (total_seconds % 86400) // 3600
     minutes = (total_seconds % 3600) // 60
 
-    parts = []
     if days > 0:
-        parts.append(f"{days}d")
-    if hours > 0 or days > 0:
-        parts.append(f"{hours}h")
-    parts.append(f"{minutes}m")
-    return " ".join(parts) if parts else "0m"
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
 
 
 async def notify_admin_token_died(app: Client, token: str, country: str, status: str, first_seen: float):
@@ -233,6 +284,73 @@ async def check_qobuz_token(client: httpx.AsyncClient, token: str) -> tuple[str,
 
 # ---------------- Core Synchronizer ----------------
 
+def build_token_entry(
+    token: str,
+    country: str,
+    status: str,
+    expiry: str,
+    is_active: bool,
+    token_meta: dict,
+    now_ts: float,
+) -> dict:
+    first_seen = token_meta.get("first_seen", now_ts)
+    added_on = format_ist_datetime(first_seen)
+
+    if is_active:
+        token_meta.pop("died_at", None)
+        elapsed = max(0.0, now_ts - first_seen)
+        timer_text = f"⏱ Working past {format_duration(elapsed)}"
+    elif status == "⚠️ [CHECK FAILED]":
+        died_at = token_meta.get("died_at")
+        if died_at:
+            elapsed = max(0.0, died_at - first_seen)
+            timer_text = f"⏹ Worked for {format_duration(elapsed)}"
+        else:
+            elapsed = max(0.0, now_ts - first_seen)
+            timer_text = f"⏱ Working past {format_duration(elapsed)}"
+    else:
+        if not token_meta.get("died_at"):
+            token_meta["died_at"] = now_ts
+        elapsed = max(0.0, token_meta["died_at"] - first_seen)
+        timer_text = f"⏹ Worked for {format_duration(elapsed)}"
+
+    return {
+        "country": country,
+        "token": token,
+        "status": status,
+        "expiry": expiry,
+        "is_active": is_active,
+        "added_on": added_on,
+        "timer_text": timer_text,
+    }
+
+
+def format_region_block(idx: int, cc: str, tokens: list) -> str:
+    flag = country_code_to_flag(cc)
+    header = f"<b>{idx}. {html.escape(cc, quote=False)} {flag}</b>"
+    token_blocks = []
+    for t_idx, t in enumerate(tokens, 1):
+        status_label = html.escape(format_table_status(t["status"]), quote=False)
+        expiry_label = html.escape(str(t["expiry"]), quote=False)
+        added_label = html.escape(t["added_on"], quote=False)
+        timer_label = html.escape(t["timer_text"], quote=False)
+        table = (
+            "<pre>"
+            f"Status │ {status_label}\n"
+            f"Expiry │ {expiry_label}\n"
+            f"Added  │ {added_label}\n"
+            f"Timer  │ {timer_label}"
+            "</pre>"
+        )
+        token_blocks.append(
+            f"<b>🔑 Token #{t_idx}</b>\n"
+            f"<code>{html.escape(t['token'], quote=False)}</code>\n"
+            f"{table}"
+        )
+    inner = "\n\n".join(token_blocks)
+    return f"{header}\n<blockquote>{inner}</blockquote>"
+
+
 async def update_token_post(app: Client, purge_dead: bool = False, incoming_tokens: list = None) -> dict:
     global vault
     print(f"[*] Fetching post {MESSAGE_ID} from @{CHANNEL_USERNAME} (Purge: {purge_dead})...")
@@ -245,14 +363,14 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
     content = msg.text
     lines = content.split("\n")
 
-    header_pattern = re.compile(r"^(\d+)\.\s+([A-Z]{2}|UNKNOWN)\s+([\U0001F1E6-\U0001F1FF]{2}|🌐)", re.IGNORECASE)
+    header_pattern = re.compile(r"^(?:🌍\s*)?(\d+)\.\s+([A-Z]{2}|UNKNOWN)\s+([\U0001F1E6-\U0001F1FF]{2}|🌐)", re.IGNORECASE)
     token_pattern = re.compile(r"^[A-Za-z0-9_-]{70,}$")
 
     existing_tokens = []
     seen_tokens = set()
     current_country = "UNKNOWN"
     title = lines[0].strip() if lines else "Qobuz Studio 2M Trial Tokens ✨"
-    unformatted_loose_tokens = incoming_tokens or []
+    unformatted_loose_tokens = list(incoming_tokens) if incoming_tokens else []
 
     for line in lines[1:]:
         stripped = line.strip()
@@ -260,11 +378,15 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
             continue
 
         if any(marker in stripped.lower() for marker in [
-            "user id:", "⚠️ must use", "app_id:", "enjoy!", "last checked:", "automatically"
+            "user id:", "⚠️ must use", "app_id:", "app_secret:", "enjoy!",
+            "last checked:", "automatically", "auto-checked", "required app credentials",
+            "🔑 token #",
         ]):
             continue
 
-        if stripped.lower().startswith("exp:") or stripped.lower().startswith("status:"):
+        if any(stripped.lower().startswith(prefix) for prefix in (
+            "exp:", "expiry", "status:", "status ", "added ", "timer ",
+        )):
             continue
 
         match_header = header_pattern.match(stripped)
@@ -305,7 +427,7 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
 
             token_meta = history[token]
 
-            if not is_active and not token_meta.get("notified_death", False):
+            if not is_active and status != "⚠️ [CHECK FAILED]" and not token_meta.get("notified_death", False):
                 await notify_admin_token_died(
                     app=app,
                     token=token,
@@ -319,20 +441,16 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
             token_meta["last_status"] = status
             token_meta["country"] = country
 
-            if purge_dead and not is_active:
+            entry = build_token_entry(token, country, status, expiry, is_active, token_meta, now_ts)
+
+            if purge_dead and not is_active and status != "⚠️ [CHECK FAILED]":
                 print(f"[x] Purging dead token ({status}): {token[:12]}...")
                 continue
 
             if country not in country_groups:
                 country_groups[country] = []
 
-            country_groups[country].append({
-                "country": country,
-                "token": token,
-                "status": status,
-                "expiry": expiry,
-                "is_active": is_active,
-            })
+            country_groups[country].append(entry)
 
         for new_token in unformatted_loose_tokens:
             if new_token in seen_tokens:
@@ -344,7 +462,11 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
                 continue
 
             country = detected_country
-            if new_token not in history:
+            if country not in country_groups:
+                country_groups[country] = []
+
+            active_in_group = [t for t in country_groups[country] if t["is_active"]]
+            if len(active_in_group) < max_limit:
                 history[new_token] = {
                     "first_seen": now_ts,
                     "country": country,
@@ -352,19 +474,8 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
                     "is_active": True,
                     "notified_death": False,
                 }
-
-            if country not in country_groups:
-                country_groups[country] = []
-
-            active_in_group = [t for t in country_groups[country] if t["is_active"]]
-            if len(active_in_group) < max_limit:
-                country_groups[country].append({
-                    "country": country,
-                    "token": new_token,
-                    "status": status,
-                    "expiry": expiry,
-                    "is_active": True,
-                })
+                entry = build_token_entry(new_token, country, status, expiry, True, history[new_token], now_ts)
+                country_groups[country].append(entry)
                 print(f"[+] Added active token directly to post for {country}")
             else:
                 if country not in standby_queue:
@@ -386,22 +497,17 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
                     if slots_needed > 0:
                         q_status, q_expiry, _, q_active = await check_qobuz_token(http_client, queued_token)
                         if q_active:
-                            if queued_token not in history:
-                                history[queued_token] = {
-                                    "first_seen": time.time(),
-                                    "country": country,
-                                    "last_status": q_status,
-                                    "is_active": True,
-                                    "notified_death": False,
-                                }
-
-                            replenished.append({
+                            history[queued_token] = {
+                                "first_seen": now_ts,
                                 "country": country,
-                                "token": queued_token,
-                                "status": q_status,
-                                "expiry": q_expiry,
+                                "last_status": q_status,
                                 "is_active": True,
-                            })
+                                "notified_death": False,
+                            }
+                            entry = build_token_entry(
+                                queued_token, country, q_status, q_expiry, True, history[queued_token], now_ts
+                            )
+                            replenished.append(entry)
                             slots_needed -= 1
                         else:
                             print(f"[x] Discarded dead token from standby: {queued_token[:12]}...")
@@ -411,60 +517,48 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
                 tokens.extend(replenished)
                 standby_queue[country] = remaining_in_queue
 
-    vault["queue"] = standby_queue
-    vault["history"] = history
-    save_vault(vault)
+        vault["queue"] = standby_queue
+        vault["history"] = history
+        save_vault(vault)
 
-    output_parts = [f"<b>{title}</b>\n"]
+        output_parts = [f"<b>{html.escape(title, quote=False)}</b>\n"]
 
-    for idx, (cc, tokens) in enumerate(sorted(country_groups.items()), 1):
-        if not tokens:
-            continue
-        flag = country_code_to_flag(cc)
-        output_parts.append(f"<b><i>{idx}. {cc} {flag}</i></b>")
+        region_idx = 1
+        for cc, tokens in sorted(country_groups.items()):
+            if not tokens:
+                continue
+            output_parts.append(format_region_block(region_idx, cc, tokens) + "\n")
+            region_idx += 1
 
-        for t in tokens:
-            token_block = f"<blockquote><code>{t['token']}</code></blockquote>"
-            status_block = f"<blockquote>Status: <b>{t['status']}</b></blockquote>"
-            exp_block = f"<blockquote>Exp: <b>{t['expiry']}</b></blockquote>"
-            output_parts.append(f"{token_block}\n{status_block}\n{exp_block}\n")
+        last_checked_timestamp = format_ist_datetime(now_ts)
+        app_keys_block = (
+            "<blockquote expandable>"
+            "<b>⚙️ Required App Credentials</b>\n"
+            "• <b>User ID:</b> <code>14232934</code>\n"
+            "• <b>app_id:</b> <code>312369995</code>\n"
+            "• <b>app_secret:</b> <code>e79f8b9be485692b0e5f9dd895826368</code>"
+            "</blockquote>"
+        )
+        status_footer_block = (
+            "<blockquote>"
+            f"☑️ <b>Last Checked:</b> <code>{last_checked_timestamp}</code>\n"
+            "<i>🔄 Auto-checked &amp; updated every hour</i>"
+            "</blockquote>"
+        )
 
-    user_id_block = "<blockquote><b>User ID:</b> <code>14232934</code></blockquote>"
-    app_keys_block = (
-        "<blockquote>"
-        "⚠️ <b>must use</b>\n"
-        "app_id: <code>312369995</code>\n"
-        "&\n"
-        "app_secret: <code>e79f8b9be485692b0e5f9dd895826368</code>"
-        "</blockquote>"
-    )
+        output_parts.append(f"{app_keys_block}\n{status_footer_block}\n\nEnjoy! 😊🥂")
+        final_formatted_message = "\n".join(output_parts)
 
-    last_checked_timestamp = get_current_ist_timestamp()
-    last_check_block = f"<blockquote>☑️ Last Checked: <b>{last_checked_timestamp}</b></blockquote>"
-    auto_check_note_block = "<blockquote><i>Note: The bot automatically checks and updates each token's status every hour.</i></blockquote>"
-
-    footer_text = (
-        f"{user_id_block}\n"
-        f"{app_keys_block}\n"
-        f"{last_check_block}\n"
-        f"{auto_check_note_block}\n\n"
-        "Enjoy! 😊🥂"
-    )
-    output_parts.append(footer_text)
-
-    final_formatted_message = "\n".join(output_parts)
-
-    print("[*] Updating channel message...")
-    await app.edit_message_text(
-        chat_id=CHANNEL_USERNAME,
-        message_id=MESSAGE_ID,
-        text=final_formatted_message,
-        parse_mode=ParseMode.HTML,
-        reply_markup=get_keyboard(),
-        disable_web_page_preview=True,
-    )
-    print(f"[+] Channel post successfully updated at {last_checked_timestamp}!")
-    return {"status": "ok", "timestamp": last_checked_timestamp}
+        print("[*] Updating channel message via Telegram Bot API...")
+        await bot_api_edit_message(
+            http_client=http_client,
+            chat_id=f"@{CHANNEL_USERNAME}",
+            message_id=MESSAGE_ID,
+            text=final_formatted_message,
+            reply_markup=get_bot_api_keyboard(),
+        )
+        print(f"[+] Channel post successfully updated at {last_checked_timestamp}!")
+        return {"status": "ok", "timestamp": last_checked_timestamp}
 
 
 # ---------------- Telegram Bot Instance & DM Handlers ----------------
