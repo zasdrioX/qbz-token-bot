@@ -65,10 +65,12 @@ def load_vault() -> dict:
                     data["queue"] = {}
                 if "history" not in data:
                     data["history"] = {}
+                if "post_tokens" not in data:
+                    data["post_tokens"] = []
                 return data
         except Exception:
             pass
-    return {"limit": DEFAULT_LIMIT, "queue": {}, "history": {}}
+    return {"limit": DEFAULT_LIMIT, "queue": {}, "history": {}, "post_tokens": []}
 
 
 def save_vault(data: dict):
@@ -113,19 +115,23 @@ def format_table_status(status: str) -> str:
     return mapping.get(status, status)
 
 
+def utf16_len(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
 async def bot_api_edit_message(
     http_client: httpx.AsyncClient,
     chat_id: str,
     message_id: int,
-    rich_html: str,
+    blocks: list,
     reply_markup: dict = None,
 ) -> None:
-    """Edit a message via Telegram Bot API 10.1+ rich_message (InputRichMessage) for native headings & tables."""
+    """Edit a message via Telegram Bot API 10.1+ rich_message (InputRichMessage blocks)."""
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText"
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
-        "rich_message": {"html": rich_html},
+        "rich_message": {"blocks": blocks},
         "link_preview_options": {"is_disabled": True},
     }
     if reply_markup is not None:
@@ -324,42 +330,52 @@ def build_token_entry(
     }
 
 
-def format_region_block(idx: int, cc: str, tokens: list) -> str:
+def _bold_text(text: str) -> dict:
+    return {
+        "text": text,
+        "entities": [{"type": "bold", "offset": 0, "length": utf16_len(text)}],
+    }
+
+
+def _code_text(text: str) -> dict:
+    return {
+        "text": text,
+        "entities": [{"type": "code", "offset": 0, "length": utf16_len(text)}],
+    }
+
+
+def build_region_blocks(idx: int, cc: str, tokens: list) -> list:
     flag = country_code_to_flag(cc)
-    parts = [f"<h3>{idx}. {html.escape(cc, quote=False)} {flag}</h3>"]
+    blocks = [
+        {
+            "type": "buttons",
+            "buttons": [
+                {
+                    "text": {"text": f"{idx}. {cc} {flag}"},
+                    "callback_data": f"region_{cc}",
+                }
+            ],
+        }
+    ]
 
     for t_idx, t in enumerate(tokens, 1):
-        parts.append(
-            f"<h4>🔑 Token #{t_idx}</h4>\n"
-            f"<blockquote><code>{html.escape(t['token'], quote=False)}</code></blockquote>"
+        blocks.append(
+            {
+                "type": "table",
+                "is_bordered": True,
+                "is_striped": True,
+                "caption": _bold_text(f"🔑 Token #{t_idx}"),
+                "cells": [
+                    [{"text": _bold_text("Token")}, {"text": _code_text(t["token"])}],
+                    [{"text": _bold_text("Status")}, {"text": {"text": format_table_status(t["status"])}}],
+                    [{"text": _bold_text("Expiry")}, {"text": {"text": str(t["expiry"])}}],
+                    [{"text": _bold_text("Added")}, {"text": {"text": t["added_on"]}}],
+                    [{"text": _bold_text("Timer")}, {"text": {"text": t["timer_text"]}}],
+                ],
+            }
         )
 
-    rows = []
-    for t_idx, t in enumerate(tokens, 1):
-        status_label = html.escape(format_table_status(t["status"]), quote=False)
-        expiry_label = html.escape(str(t["expiry"]), quote=False)
-        added_label = html.escape(t["added_on"], quote=False)
-        timer_label = html.escape(t["timer_text"], quote=False)
-        rows.append(
-            f"<tr>"
-            f"<td><b>#{t_idx}</b></td>"
-            f"<td>{status_label}</td>"
-            f"<td>{expiry_label}</td>"
-            f"<td>{added_label}</td>"
-            f"<td>{timer_label}</td>"
-            f"</tr>"
-        )
-
-    table_html = (
-        "<table>"
-        "<thead><tr>"
-        "<th>#</th><th>Status</th><th>Expiry</th><th>Added</th><th>Timer</th>"
-        "</tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody>"
-        "</table>"
-    )
-    parts.append(table_html)
-    return "\n".join(parts)
+    return blocks
 
 
 async def update_token_post(app: Client, purge_dead: bool = False, incoming_tokens: list = None) -> dict:
@@ -375,7 +391,12 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
     lines = content.split("\n")
 
     header_pattern = re.compile(r"^(?:🌍\s*)?(\d+)\.\s+([A-Z]{2}|UNKNOWN)\s+([\U0001F1E6-\U0001F1FF]{2}|🌐)", re.IGNORECASE)
-    token_pattern = re.compile(r"^[A-Za-z0-9_-]{70,}$")
+    token_search_pattern = re.compile(r"[A-Za-z0-9_-]{70,}")
+
+    max_limit = vault.get("limit", DEFAULT_LIMIT)
+    standby_queue = vault.get("queue", {})
+    history = vault.get("history", {})
+    known_post_tokens = set(vault.get("post_tokens", []))
 
     existing_tokens = []
     seen_tokens = set()
@@ -405,17 +426,16 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
             current_country = match_header.group(2).upper()
             continue
 
-        if token_pattern.match(stripped):
-            if stripped not in seen_tokens:
-                seen_tokens.add(stripped)
+        for tok in token_search_pattern.findall(stripped):
+            if tok not in seen_tokens:
+                seen_tokens.add(tok)
                 if current_country != "UNKNOWN":
-                    existing_tokens.append({"token": stripped, "assigned_country": current_country})
+                    existing_tokens.append({"token": tok, "assigned_country": current_country})
+                elif tok in known_post_tokens or tok in history:
+                    fallback_cc = history.get(tok, {}).get("country", "UNKNOWN")
+                    existing_tokens.append({"token": tok, "assigned_country": fallback_cc})
                 else:
-                    unformatted_loose_tokens.append(stripped)
-
-    max_limit = vault.get("limit", DEFAULT_LIMIT)
-    standby_queue = vault.get("queue", {})
-    history = vault.get("history", {})
+                    unformatted_loose_tokens.append(tok)
 
     now_ts = time.time()
     print(f"[*] Validating {len(existing_tokens)} tokens from channel post...")
@@ -530,42 +550,66 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
 
         vault["queue"] = standby_queue
         vault["history"] = history
+        vault["post_tokens"] = [
+            t["token"]
+            for tokens in country_groups.values()
+            for t in tokens
+        ]
         save_vault(vault)
 
-        output_parts = [f"<h2>{html.escape(title, quote=False)}</h2>\n"]
+        blocks = [
+            {
+                "type": "heading",
+                "size": 1,
+                "text": {"text": title},
+            }
+        ]
 
         region_idx = 1
         for cc, tokens in sorted(country_groups.items()):
             if not tokens:
                 continue
-            output_parts.append(format_region_block(region_idx, cc, tokens) + "\n")
+            blocks.extend(build_region_blocks(region_idx, cc, tokens))
             region_idx += 1
 
         last_checked_timestamp = format_ist_datetime(now_ts)
-        app_keys_block = (
-            "<blockquote expandable>"
-            "<b>⚙️ Required App Credentials</b>\n"
-            "• <b>User ID:</b> <code>14232934</code>\n"
-            "• <b>app_id:</b> <code>312369995</code>\n"
-            "• <b>app_secret:</b> <code>e79f8b9be485692b0e5f9dd895826368</code>"
-            "</blockquote>"
+        blocks.append(
+            {
+                "type": "blockquote",
+                "text": {
+                    "text": (
+                        "⚙️ Required App Credentials\n"
+                        "• User ID: 14232934\n"
+                        "• app_id: 312369995\n"
+                        "• app_secret: e79f8b9be485692b0e5f9dd895826368"
+                    )
+                },
+            }
         )
-        status_footer_block = (
-            "<blockquote>"
-            f"☑️ <b>Last Checked:</b> <code>{last_checked_timestamp}</code>\n"
-            "<i>🔄 Auto-checked &amp; updated every hour</i>"
-            "</blockquote>"
+        blocks.append(
+            {
+                "type": "blockquote",
+                "text": {
+                    "text": (
+                        f"☑️ Last Checked: {last_checked_timestamp}\n"
+                        "🔄 Auto-checked & updated every hour"
+                    )
+                },
+            }
+        )
+        blocks.append(
+            {
+                "type": "paragraph",
+                "text": {"text": "Enjoy! 😊🥂"},
+            }
         )
 
-        output_parts.append(f"{app_keys_block}\n{status_footer_block}\n\n<p>Enjoy! 😊🥂</p>")
-        final_formatted_message = "\n".join(output_parts)
-
-        print("[*] Updating channel message via Telegram Bot API (rich_message)...")
+        print("[*] Updating channel message via Telegram Bot API (rich_message blocks)...")
         await bot_api_edit_message(
             http_client=http_client,
             chat_id=f"@{CHANNEL_USERNAME}",
             message_id=MESSAGE_ID,
-            rich_html=final_formatted_message,
+            blocks=blocks,
             reply_markup=get_bot_api_keyboard(),
         )
         print(f"[+] Channel post successfully updated at {last_checked_timestamp}!")
@@ -810,6 +854,12 @@ async def dm_add_tokens_handler(client: Client, message: Message):
 @app.on_callback_query()
 async def callback_handler(client: Client, callback: CallbackQuery):
     global LAST_CHECK_TIMESTAMP
+
+    if callback.data and callback.data.startswith("region_"):
+        cc = callback.data.split("_", 1)[1]
+        flag = country_code_to_flag(cc)
+        await callback.answer(f"📍 Region: {cc} {flag}", show_alert=False)
+        return
 
     if ADMIN_USER_ID and callback.from_user.id != ADMIN_USER_ID:
         if callback.data == "purge_dead_tokens":
