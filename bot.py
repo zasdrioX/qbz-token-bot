@@ -10,7 +10,7 @@ from datetime import datetime, timezone, timedelta
 import httpx
 from aiohttp import web
 from dotenv import load_dotenv
-from pyrogram import Client, filters, idle
+from pyrogram import Client, filters, idle, raw
 from pyrogram.enums import ParseMode
 from pyrogram.errors import RPCError
 from pyrogram.types import (
@@ -383,12 +383,23 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
     print(f"[*] Fetching post {MESSAGE_ID} from @{CHANNEL_USERNAME} (Purge: {purge_dead})...")
     msg: Message = await app.get_messages(CHANNEL_USERNAME, MESSAGE_ID)
 
-    if not msg or not msg.text:
-        print("[-] Could not retrieve message content.")
-        return {"status": "error", "message": "Failed to fetch post"}
+    content = (msg.text or msg.caption or "") if msg else ""
+    if not content:
+        try:
+            peer = await app.resolve_peer(CHANNEL_USERNAME)
+            raw_res = await app.invoke(
+                raw.functions.channels.GetMessages(
+                    channel=peer,
+                    id=[raw.types.InputMessageID(id=MESSAGE_ID)],
+                )
+            )
+            if raw_res and getattr(raw_res, "messages", None):
+                raw_msg = raw_res.messages[0]
+                content = getattr(raw_msg, "message", "") or ""
+        except Exception as e:
+            print(f"[-] Raw message fetch fallback failed: {e}")
 
-    content = msg.text
-    lines = content.split("\n")
+    lines = content.split("\n") if content else []
 
     header_pattern = re.compile(r"^(?:🌍\s*)?(\d+)\.\s+([A-Z]{2}|UNKNOWN)\s+([\U0001F1E6-\U0001F1FF]{2}|🌐)", re.IGNORECASE)
     token_search_pattern = re.compile(r"[A-Za-z0-9_-]{70,}")
@@ -401,7 +412,7 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
     existing_tokens = []
     seen_tokens = set()
     current_country = "UNKNOWN"
-    title = lines[0].strip() if lines else "Qobuz Studio 2M Trial Tokens ✨"
+    title = lines[0].strip() if lines and lines[0].strip() else "Qobuz Tokens ✨"
     unformatted_loose_tokens = list(incoming_tokens) if incoming_tokens else []
 
     for line in lines[1:]:
@@ -436,6 +447,18 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
                     existing_tokens.append({"token": tok, "assigned_country": fallback_cc})
                 else:
                     unformatted_loose_tokens.append(tok)
+
+    if not existing_tokens and vault.get("post_tokens"):
+        print(f"[*] Using {len(vault['post_tokens'])} cached post token(s) from vault...")
+        for tok in vault["post_tokens"]:
+            if tok not in seen_tokens:
+                seen_tokens.add(tok)
+                fallback_cc = history.get(tok, {}).get("country", "UNKNOWN")
+                existing_tokens.append({"token": tok, "assigned_country": fallback_cc})
+
+    if not content and not existing_tokens and not unformatted_loose_tokens:
+        print("[-] Could not retrieve message content and no cached/incoming tokens available.")
+        return {"status": "error", "message": "Failed to fetch post"}
 
     now_ts = time.time()
     print(f"[*] Validating {len(existing_tokens)} tokens from channel post...")
@@ -573,36 +596,43 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
             region_idx += 1
 
         last_checked_timestamp = format_ist_datetime(now_ts)
-        blocks.append(
-            {
-                "type": "blockquote",
+
+        def _labeled_code(label: str, value: str) -> dict:
+            full = f"{label}{value}"
+            return {
+                "type": "paragraph",
                 "text": {
-                    "text": (
-                        "⚙️ Required App Credentials\n"
-                        "• User ID: 14232934\n"
-                        "• app_id: 312369995\n"
-                        "• app_secret: e79f8b9be485692b0e5f9dd895826368"
-                    )
+                    "text": full,
+                    "entities": [
+                        {"type": "bold", "offset": 0, "length": utf16_len(label)},
+                        {"type": "code", "offset": utf16_len(label), "length": utf16_len(value)},
+                    ],
                 },
             }
-        )
-        blocks.append(
-            {
-                "type": "blockquote",
-                "text": {
-                    "text": (
-                        f"☑️ Last Checked: {last_checked_timestamp}\n"
-                        "🔄 Auto-checked & updated every hour"
-                    )
-                },
-            }
-        )
-        blocks.append(
+
+        blocks.extend([
+            {"type": "divider"},
+            {"type": "heading", "size": 3, "text": {"text": "⚙️ Required App Credentials"}},
+            _labeled_code("• User ID: ", "14232934"),
+            _labeled_code("• app_id: ", "312369995"),
+            _labeled_code("• app_secret: ", "e79f8b9be485692b0e5f9dd895826368"),
+            {"type": "divider"},
+            _labeled_code("☑️ Last Checked: ", last_checked_timestamp),
             {
                 "type": "paragraph",
-                "text": {"text": "Enjoy! 😊🥂"},
-            }
-        )
+                "text": {
+                    "text": "🔄 Auto-checked & updated every hour",
+                    "entities": [
+                        {
+                            "type": "italic",
+                            "offset": 0,
+                            "length": utf16_len("🔄 Auto-checked & updated every hour"),
+                        }
+                    ],
+                },
+            },
+            {"type": "paragraph", "text": {"text": "Enjoy! 😊🥂"}},
+        ])
 
         print("[*] Updating channel message via Telegram Bot API (rich_message blocks)...")
         await bot_api_edit_message(
