@@ -385,9 +385,10 @@ def format_region_html(idx: int, cc: str, tokens: list) -> str:
     flag = country_code_to_flag(cc)
     cc_esc = html.escape(cc, quote=False)
     parts = [
+        "<hr>",
         '<tg-button-row align="center">'
         f'<tg-button type="callback_data" data="region_{cc_esc}"><b>{idx}. {cc_esc} {flag}</b></tg-button>'
-        '</tg-button-row>'
+        '</tg-button-row>',
     ]
 
     for t_idx, t in enumerate(tokens, 1):
@@ -409,8 +410,24 @@ def format_region_html(idx: int, cc: str, tokens: list) -> str:
             "</tbody>"
             "</table>"
         )
-
     return "\n".join(parts)
+
+
+MAIN_TITLE = "🎵 Qobuz Studio Tokens ✨"
+
+
+def build_footer_html(last_checked_timestamp: str) -> str:
+    return (
+        "<hr>\n"
+        "<h3>⚙️ Required App Credentials</h3>\n"
+        "<p>• <b>User ID:</b> <code>14232934</code></p>\n"
+        "<p>• <b>app_id:</b> <code>312369995</code></p>\n"
+        "<p>• <b>app_secret:</b> <code>e79f8b9be485692b0e5f9dd895826368</code></p>\n"
+        "<hr>\n"
+        f"<p>☑️ <b>Last Checked:</b> <code>{last_checked_timestamp}</code></p>\n"
+        "<p><i>🔄 Auto-checked &amp; updated every hour</i></p>\n"
+        "<p>Enjoy! 😊🥂</p>"
+    )
 
 
 async def update_token_post(app: Client, purge_dead: bool = False, incoming_tokens: list = None) -> dict:
@@ -629,8 +646,7 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
         ]
         save_vault(vault)
 
-        main_title = "🎵 Qobuz Studio Tokens ✨"
-        output_parts = [f"<h1><b><i>{html.escape(main_title, quote=False)}</i></b></h1>\n"]
+        output_parts = [f"<h1><b><i>{html.escape(MAIN_TITLE, quote=False)}</i></b></h1>\n"]
 
         region_idx = 1
         for cc, tokens in sorted(country_groups.items()):
@@ -639,19 +655,11 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
             output_parts.append(format_region_html(region_idx, cc, tokens) + "\n")
             region_idx += 1
 
+        if region_idx == 1:
+            output_parts.append("<blockquote><i>⏳ No active tokens posted right now. Stay tuned!</i></blockquote>\n")
+
         last_checked_timestamp = format_ist_datetime(now_ts)
-        footer_html = (
-            "<hr>\n"
-            "<h3>⚙️ Required App Credentials</h3>\n"
-            "<p>• <b>User ID:</b> <code>14232934</code></p>\n"
-            "<p>• <b>app_id:</b> <code>312369995</code></p>\n"
-            "<p>• <b>app_secret:</b> <code>e79f8b9be485692b0e5f9dd895826368</code></p>\n"
-            "<hr>\n"
-            f"<p>☑️ <b>Last Checked:</b> <code>{last_checked_timestamp}</code></p>\n"
-            "<p><i>🔄 Auto-checked &amp; updated every hour</i></p>\n"
-            "<p>Enjoy! 😊🥂</p>"
-        )
-        output_parts.append(footer_html)
+        output_parts.append(build_footer_html(last_checked_timestamp))
         final_formatted_message = "\n".join(output_parts)
 
         print("[*] Updating channel message via Telegram Bot API (rich_message HTML)...")
@@ -694,6 +702,7 @@ async def dm_start_cmd(_, message: Message):
         "<b>Available Commands:</b>\n"
         "• <code>/recheck</code> - Force refresh of channel post & queue\n"
         "• <code>/purge</code> - Remove all expired/invalid tokens from post\n"
+        "• <code>/deleteall</code> - Remove all tokens from post (including working ones)\n"
         "• <code>/limit &lt;number&gt;</code> - Change max tokens shown per region\n"
         "• <code>/queue</code> - View tokens stored in standby\n\n"
         "💡 <i>To add new tokens: send or paste raw tokens directly into this chat!</i>"
@@ -766,6 +775,45 @@ async def dm_purge_cmd(client: Client, message: Message):
         try:
             res = await update_token_post(client, purge_dead=True)
             await wait_msg.edit_text(f"✅ Post purged & updated at {res.get('timestamp')}")
+        except Exception as e:
+            await wait_msg.edit_text(f"❌ Failed: {e}")
+
+
+@app.on_message(filters.private & admin_filter & filters.command("deleteall"))
+async def dm_deleteall_cmd(client: Client, message: Message):
+    global LAST_CHECK_TIMESTAMP, vault
+    if CHECK_LOCK.locked():
+        await message.reply_text("⏳ A check is currently running. Please wait...")
+        return
+
+    wait_msg = await message.reply_text("🗑️ Removing all tokens from the channel post...")
+    async with CHECK_LOCK:
+        now_ts = time.time()
+        LAST_CHECK_TIMESTAMP = now_ts
+        try:
+            removed_count = len(vault.get("post_tokens", []))
+            vault["post_tokens"] = []
+            save_vault(vault)
+
+            last_checked_timestamp = format_ist_datetime(now_ts)
+            empty_post_html = "\n".join([
+                f"<h1><b><i>{html.escape(MAIN_TITLE, quote=False)}</i></b></h1>\n",
+                "<blockquote><i>⏳ No active tokens posted right now. Stay tuned!</i></blockquote>\n",
+                build_footer_html(last_checked_timestamp),
+            ])
+
+            async with httpx.AsyncClient() as http_client:
+                await bot_api_edit_message(
+                    http_client=http_client,
+                    chat_id=f"@{CHANNEL_USERNAME}",
+                    message_id=MESSAGE_ID,
+                    rich_html=empty_post_html,
+                    reply_markup=get_bot_api_keyboard(),
+                )
+
+            await wait_msg.edit_text(
+                f"✅ Removed all tokens from the post ({removed_count} cleared) at {last_checked_timestamp}."
+            )
         except Exception as e:
             await wait_msg.edit_text(f"❌ Failed: {e}")
 
@@ -1000,6 +1048,7 @@ async def main():
             BotCommand("start", "Admin: Show admin console"),
             BotCommand("recheck", "Admin: Force refresh channel post"),
             BotCommand("purge", "Admin: Remove expired tokens"),
+            BotCommand("deleteall", "Admin: Remove all tokens from post"),
             BotCommand("limit", "Admin: Set max tokens per region"),
             BotCommand("queue", "Admin: View standby tokens"),
         ])
