@@ -147,6 +147,57 @@ async def bot_api_edit_message(
         raise RuntimeError(f"Telegram Bot API error: {desc}")
 
 
+async def bot_api_fetch_post_tokens_fallback(
+    http_client: httpx.AsyncClient,
+    channel_username: str,
+    message_id: int,
+    admin_user_id: int,
+) -> list:
+    """Fallback to read tokens from a Rich Message via Bot API forwardMessage + deleteMessage."""
+    if not admin_user_id:
+        return []
+    fwd_url = f"https://api.telegram.org/bot{BOT_TOKEN}/forwardMessage"
+    del_url = f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMessage"
+    try:
+        resp = await http_client.post(
+            fwd_url,
+            json={
+                "chat_id": admin_user_id,
+                "from_chat_id": f"@{channel_username}",
+                "message_id": message_id,
+                "disable_notification": True,
+            },
+            timeout=15,
+        )
+        data = resp.json() if resp.text else {}
+        if not data.get("ok"):
+            print(f"[-] Bot API forward fallback failed: {data.get('description')}")
+            return []
+        result = data.get("result", {})
+        fwd_msg_id = result.get("message_id")
+        if fwd_msg_id:
+            try:
+                await http_client.post(
+                    del_url,
+                    json={"chat_id": admin_user_id, "message_id": fwd_msg_id},
+                    timeout=10,
+                )
+            except Exception:
+                pass
+        raw_json_str = json.dumps(result, ensure_ascii=False)
+        tokens = re.findall(r"[A-Za-z0-9_-]{70,}", raw_json_str)
+        seen = set()
+        unique_tokens = []
+        for t in tokens:
+            if t not in seen:
+                seen.add(t)
+                unique_tokens.append(t)
+        return unique_tokens
+    except Exception as e:
+        print(f"[-] Bot API forward fallback error: {e}")
+        return []
+
+
 def country_code_to_flag(country_code: str) -> str:
     if not country_code or len(country_code) != 2 or country_code.upper() == "UNKNOWN":
         return "🌐"
@@ -434,15 +485,29 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
                 fallback_cc = history.get(tok, {}).get("country", "UNKNOWN")
                 existing_tokens.append({"token": tok, "assigned_country": fallback_cc})
 
-    if not content and not existing_tokens and not unformatted_loose_tokens:
-        print("[-] Could not retrieve message content and no cached/incoming tokens available.")
-        return {"status": "error", "message": "Failed to fetch post"}
-
     now_ts = time.time()
-    print(f"[*] Validating {len(existing_tokens)} tokens from channel post...")
     country_groups = {}
 
     async with httpx.AsyncClient() as http_client:
+        if not existing_tokens:
+            print("[*] Attempting Bot API fallback to read tokens from channel post...")
+            fallback_tokens = await bot_api_fetch_post_tokens_fallback(
+                http_client=http_client,
+                channel_username=CHANNEL_USERNAME,
+                message_id=MESSAGE_ID,
+                admin_user_id=ADMIN_USER_ID,
+            )
+            for tok in fallback_tokens:
+                if tok not in seen_tokens:
+                    seen_tokens.add(tok)
+                    fallback_cc = history.get(tok, {}).get("country", "UNKNOWN")
+                    existing_tokens.append({"token": tok, "assigned_country": fallback_cc})
+
+        if not content and not existing_tokens and not unformatted_loose_tokens:
+            print("[-] Could not retrieve message content and no cached/incoming tokens available.")
+            return {"status": "error", "message": "Failed to fetch post"}
+
+        print(f"[*] Validating {len(existing_tokens)} tokens from channel post...")
         for item in existing_tokens:
             token = item["token"]
             status, expiry, detected_country, is_active = await check_qobuz_token(http_client, token)
