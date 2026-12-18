@@ -397,14 +397,15 @@ def format_region_html(idx: int, cc: str, tokens: list) -> str:
         added_label = html.escape(t["added_on"], quote=False)
         timer_label = html.escape(t["timer_text"], quote=False)
         parts.append(
-            "<table>"
-            f"<caption><b>🔑 Token #{t_idx}</b></caption>"
+            '<table border="1">'
             "<tbody>"
-            f'<tr><td align="center"><b>Token</b><br><code>{token_esc}</code></td></tr>'
-            f'<tr><td align="center"><b>Status</b><br>{status_label}</td></tr>'
-            f'<tr><td align="center"><b>Expiry</b><br>{expiry_label}</td></tr>'
-            f'<tr><td align="center"><b>Added</b><br>{added_label}</td></tr>'
-            f'<tr><td align="center"><b>Timer</b><br>{timer_label}</td></tr>'
+            f'<tr><th align="center"><b>Token #{t_idx}</b><br><code>{token_esc}</code></th></tr>'
+            f'<tr><td align="center">'
+            f"<b>Status:</b> {status_label}<br>"
+            f"<b>Expiry:</b> {expiry_label}<br>"
+            f"<b>Added:</b> {added_label}<br>"
+            f"<b>Timer:</b> {timer_label}"
+            "</td></tr>"
             "</tbody>"
             "</table>"
         )
