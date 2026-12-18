@@ -383,7 +383,12 @@ def build_token_entry(
 
 def format_region_html(idx: int, cc: str, tokens: list) -> str:
     flag = country_code_to_flag(cc)
-    parts = [f"<h3><code>{idx}. {html.escape(cc, quote=False)} {flag}</code></h3>"]
+    cc_esc = html.escape(cc, quote=False)
+    parts = [
+        '<tg-button-row align="center">'
+        f'<tg-button type="callback_data" data="region_{cc_esc}"><b>{idx}. {cc_esc} {flag}</b></tg-button>'
+        '</tg-button-row>'
+    ]
 
     for t_idx, t in enumerate(tokens, 1):
         token_esc = html.escape(t["token"], quote=False)
@@ -392,14 +397,14 @@ def format_region_html(idx: int, cc: str, tokens: list) -> str:
         added_label = html.escape(t["added_on"], quote=False)
         timer_label = html.escape(t["timer_text"], quote=False)
         parts.append(
-            f"<h4>🔑 Token #{t_idx}</h4>\n"
             "<table>"
+            f"<caption><b>🔑 Token #{t_idx}</b></caption>"
             "<tbody>"
-            f"<tr><th>Token</th><td><code>{token_esc}</code></td></tr>"
-            f"<tr><th>Status</th><td>{status_label}</td></tr>"
-            f"<tr><th>Expiry</th><td>{expiry_label}</td></tr>"
-            f"<tr><th>Added</th><td>{added_label}</td></tr>"
-            f"<tr><th>Timer</th><td>{timer_label}</td></tr>"
+            f'<tr><td align="center"><b>Token</b><br><code>{token_esc}</code></td></tr>'
+            f'<tr><td align="center"><b>Status</b><br>{status_label}</td></tr>'
+            f'<tr><td align="center"><b>Expiry</b><br>{expiry_label}</td></tr>'
+            f'<tr><td align="center"><b>Added</b><br>{added_label}</td></tr>'
+            f'<tr><td align="center"><b>Timer</b><br>{timer_label}</td></tr>'
             "</tbody>"
             "</table>"
         )
@@ -623,7 +628,8 @@ async def update_token_post(app: Client, purge_dead: bool = False, incoming_toke
         ]
         save_vault(vault)
 
-        output_parts = [f"<h1>{html.escape(title, quote=False)}</h1>\n"]
+        main_title = "🎵 Qobuz Studio Tokens ✨"
+        output_parts = [f"<h1><b><i>{html.escape(main_title, quote=False)}</i></b></h1>\n"]
 
         region_idx = 1
         for cc, tokens in sorted(country_groups.items()):
