@@ -54,6 +54,15 @@ VAULT_FILE = "tokens_vault.json"
 
 # ---------------- State & Standby Queue Storage ----------------
 
+DEFAULT_SETTINGS = {
+    "token_layout": "table_copy_btn",  # "table_copy_btn" | "quote_above_table" | "table_only"
+    "auto_purge": False,
+    "death_alerts": True,
+    "show_region_pills": True,
+    "show_credentials": True,
+}
+
+
 def load_vault() -> dict:
     if os.path.exists(VAULT_FILE):
         try:
@@ -67,10 +76,20 @@ def load_vault() -> dict:
                     data["history"] = {}
                 if "post_tokens" not in data:
                     data["post_tokens"] = []
+                settings = dict(DEFAULT_SETTINGS)
+                if isinstance(data.get("settings"), dict):
+                    settings.update(data["settings"])
+                data["settings"] = settings
                 return data
         except Exception:
             pass
-    return {"limit": DEFAULT_LIMIT, "queue": {}, "history": {}, "post_tokens": []}
+    return {
+        "limit": DEFAULT_LIMIT,
+        "queue": {},
+        "history": {},
+        "post_tokens": [],
+        "settings": dict(DEFAULT_SETTINGS),
+    }
 
 
 def save_vault(data: dict):
@@ -79,6 +98,12 @@ def save_vault(data: dict):
 
 
 vault = load_vault()
+
+
+def get_settings() -> dict:
+    if not isinstance(vault.get("settings"), dict):
+        vault["settings"] = dict(DEFAULT_SETTINGS)
+    return vault["settings"]
 
 
 # ---------------- Utilities & Formatters ----------------
@@ -249,6 +274,8 @@ def format_duration(seconds: float) -> str:
 
 
 async def notify_admin_token_died(app: Client, token: str, country: str, status: str, first_seen: float):
+    if not get_settings().get("death_alerts", True):
+        return
     if not ADMIN_USER_ID:
         print("[-] Notification skipped: ADMIN_USER_ID not configured!")
         return
@@ -381,15 +408,23 @@ def build_token_entry(
     }
 
 
-def format_region_html(idx: int, cc: str, tokens: list) -> str:
+def format_region_html(idx: int, cc: str, tokens: list, settings: dict = None) -> str:
+    cfg = settings if settings is not None else get_settings()
+    token_layout = cfg.get("token_layout", "table_copy_btn")
+    show_region_pills = cfg.get("show_region_pills", True)
+
     flag = country_code_to_flag(cc)
     cc_esc = html.escape(cc, quote=False)
-    parts = [
-        "<hr>",
-        '<tg-button-row align="center">'
-        f'<tg-button type="callback_data" data="region_{cc_esc}"><b>{idx}. {cc_esc} {flag}</b></tg-button>'
-        '</tg-button-row>',
-    ]
+    if show_region_pills:
+        region_header = (
+            '<tg-button-row align="center">'
+            f'<tg-button type="callback_data" data="region_{cc_esc}"><b>{idx}. {cc_esc} {flag}</b></tg-button>'
+            '</tg-button-row>'
+        )
+    else:
+        region_header = f"<h3><b>{idx}. {cc_esc} {flag}</b></h3>"
+
+    parts = ["<hr>", region_header]
 
     for t_idx, t in enumerate(tokens, 1):
         token_esc = html.escape(t["token"], quote=False)
@@ -397,37 +432,66 @@ def format_region_html(idx: int, cc: str, tokens: list) -> str:
         expiry_label = html.escape(str(t["expiry"]), quote=False)
         added_label = html.escape(t["added_on"], quote=False)
         timer_label = html.escape(t["timer_text"], quote=False)
-        parts.append(
-            '<table border="1">'
-            "<tbody>"
-            f'<tr><th align="center"><b>Token #{t_idx}</b><br><code>{token_esc}</code></th></tr>'
-            f'<tr><td align="center">'
+
+        details_cell = (
+            '<tr><td align="center">'
             f"<b>Status:</b> {status_label}<br>"
             f"<b>Expiry:</b> {expiry_label}<br>"
             f"<b>Added:</b> {added_label}<br>"
             f"<b>Timer:</b> {timer_label}"
             "</td></tr>"
-            "</tbody>"
-            "</table>"
         )
+
+        if token_layout == "quote_above_table":
+            parts.append(
+                f"<blockquote><code>{token_esc}</code></blockquote>\n"
+                '<table border="1">'
+                "<tbody>"
+                f'<tr><th align="center"><b>Token #{t_idx}</b></th></tr>'
+                f"{details_cell}"
+                "</tbody>"
+                "</table>"
+            )
+        else:
+            parts.append(
+                '<table border="1">'
+                "<tbody>"
+                f'<tr><th align="center"><b>Token #{t_idx}</b><br><code>{token_esc}</code></th></tr>'
+                f"{details_cell}"
+                "</tbody>"
+                "</table>"
+            )
+            if token_layout == "table_copy_btn":
+                parts.append(
+                    '<tg-button-row align="center">'
+                    f'<tg-button type="copy_text" text="{token_esc}">📋 Copy Token #{t_idx}</tg-button>'
+                    '</tg-button-row>'
+                )
+
     return "\n".join(parts)
 
 
 MAIN_TITLE = "🎵 Qobuz Studio Tokens ✨"
 
 
-def build_footer_html(last_checked_timestamp: str) -> str:
-    return (
-        "<hr>\n"
-        "<h3>⚙️ Required App Credentials</h3>\n"
-        "<p>• <b>User ID:</b> <code>14232934</code></p>\n"
-        "<p>• <b>app_id:</b> <code>312369995</code></p>\n"
-        "<p>• <b>app_secret:</b> <code>e79f8b9be485692b0e5f9dd895826368</code></p>\n"
-        "<hr>\n"
-        f"<p>☑️ <b>Last Checked:</b> <code>{last_checked_timestamp}</code></p>\n"
-        "<p><i>🔄 Auto-checked &amp; updated every hour</i></p>\n"
-        "<p>Enjoy! 😊🥂</p>"
-    )
+def build_footer_html(last_checked_timestamp: str, settings: dict = None) -> str:
+    cfg = settings if settings is not None else get_settings()
+    parts = []
+    if cfg.get("show_credentials", True):
+        parts.extend([
+            "<hr>",
+            "<h3>⚙️ Required App Credentials</h3>",
+            "<p>• <b>User ID:</b> <code>14232934</code></p>",
+            "<p>• <b>app_id:</b> <code>312369995</code></p>",
+            "<p>• <b>app_secret:</b> <code>e79f8b9be485692b0e5f9dd895826368</code></p>",
+        ])
+    parts.extend([
+        "<hr>",
+        f"<p>☑️ <b>Last Checked:</b> <code>{last_checked_timestamp}</code></p>",
+        "<p><i>🔄 Auto-checked &amp; updated every hour</i></p>",
+        "<p>Enjoy! 😊🥂</p>",
+    ])
+    return "\n".join(parts)
 
 
 async def update_token_post(app: Client, purge_dead: bool = False, incoming_tokens: list = None) -> dict:
@@ -704,10 +768,77 @@ async def dm_start_cmd(_, message: Message):
         "• <code>/purge</code> - Remove all expired/invalid tokens from post\n"
         "• <code>/deleteall</code> - Remove all tokens from post (including working ones)\n"
         "• <code>/limit &lt;number&gt;</code> - Change max tokens shown per region\n"
-        "• <code>/queue</code> - View tokens stored in standby\n\n"
+        "• <code>/queue</code> - View tokens stored in standby\n"
+        "• <code>/settings</code> - Configure token layout & bot options\n\n"
         "💡 <i>To add new tokens: send or paste raw tokens directly into this chat!</i>"
     )
     await message.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+LAYOUT_LABELS = {
+    "table_copy_btn": "Table + Copy Button (iOS & Android)",
+    "quote_above_table": "Quote Block + Table (Monospace)",
+    "table_only": "Table Only",
+}
+
+
+def build_settings_view() -> tuple[str, InlineKeyboardMarkup]:
+    cfg = get_settings()
+    layout = cfg.get("token_layout", "table_copy_btn")
+    limit = vault.get("limit", DEFAULT_LIMIT)
+    auto_purge = cfg.get("auto_purge", False)
+    death_alerts = cfg.get("death_alerts", True)
+    region_pills = cfg.get("show_region_pills", True)
+    show_creds = cfg.get("show_credentials", True)
+
+    def _on_off(val: bool) -> str:
+        return "✅ ON" if val else "❌ OFF"
+
+    text = (
+        "⚙️ <b>Bot Settings (Admin Only)</b>\n\n"
+        f"• <b>Token Copy Layout:</b> <code>{LAYOUT_LABELS.get(layout, layout)}</code>\n"
+        f"• <b>Max Tokens / Region:</b> <code>{limit}</code>\n"
+        f"• <b>Death Alerts DM:</b> {_on_off(death_alerts)}\n"
+        f"• <b>Auto-Purge Dead (Hourly):</b> {_on_off(auto_purge)}\n"
+        f"• <b>Region Pill Buttons:</b> {_on_off(region_pills)}\n"
+        f"• <b>Show App Credentials:</b> {_on_off(show_creds)}\n\n"
+        "<i>Tap any option below to change it, then tap <b>Apply & Refresh Post</b>.</i>"
+    )
+
+    def _mark(key: str, label: str) -> str:
+        return f"✅ {label}" if layout == key else label
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(_mark("table_copy_btn", "Table + Copy"), callback_data="cfg_layout_table_copy_btn"),
+            InlineKeyboardButton(_mark("quote_above_table", "Quote + Table"), callback_data="cfg_layout_quote_above_table"),
+            InlineKeyboardButton(_mark("table_only", "Table Only"), callback_data="cfg_layout_table_only"),
+        ],
+        [
+            InlineKeyboardButton("➖ Limit", callback_data="cfg_limit_dec"),
+            InlineKeyboardButton(f"Limit: {limit}", callback_data="cfg_noop"),
+            InlineKeyboardButton("➕ Limit", callback_data="cfg_limit_inc"),
+        ],
+        [
+            InlineKeyboardButton(f"🔔 Alerts: {'ON' if death_alerts else 'OFF'}", callback_data="cfg_toggle_death_alerts"),
+            InlineKeyboardButton(f"🧹 Auto-Purge: {'ON' if auto_purge else 'OFF'}", callback_data="cfg_toggle_auto_purge"),
+        ],
+        [
+            InlineKeyboardButton(f"🏷️ Pills: {'ON' if region_pills else 'OFF'}", callback_data="cfg_toggle_show_region_pills"),
+            InlineKeyboardButton(f"⚙️ Creds: {'ON' if show_creds else 'OFF'}", callback_data="cfg_toggle_show_credentials"),
+        ],
+        [
+            InlineKeyboardButton("🔄 Apply & Refresh Post", callback_data="cfg_apply"),
+            InlineKeyboardButton("❌ Close", callback_data="cfg_close"),
+        ],
+    ])
+    return text, keyboard
+
+
+@app.on_message(filters.private & admin_filter & filters.command("settings"))
+async def dm_settings_cmd(_, message: Message):
+    text, keyboard = build_settings_view()
+    await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
 
 @app.on_message(filters.private & admin_filter & filters.command("limit"))
@@ -962,9 +1093,65 @@ async def callback_handler(client: Client, callback: CallbackQuery):
     if ADMIN_USER_ID and callback.from_user.id != ADMIN_USER_ID:
         if callback.data == "purge_dead_tokens":
             msg = "⛔ Access denied: Only bot admin can purge tokens."
+        elif callback.data and callback.data.startswith("cfg_"):
+            msg = "⛔ Access denied: Only bot admin can change settings."
         else:
             msg = "⛔ Access denied: Only bot admin can trigger re-checks."
         await callback.answer(msg, show_alert=True)
+        return
+
+    if callback.data and callback.data.startswith("cfg_"):
+        cfg = get_settings()
+        action = callback.data[4:]
+
+        if action == "noop":
+            await callback.answer()
+            return
+
+        if action == "close":
+            await callback.message.delete()
+            await callback.answer("Settings closed.")
+            return
+
+        if action == "apply":
+            if CHECK_LOCK.locked():
+                await callback.answer("⏳ A check is currently running. Please wait...", show_alert=True)
+                return
+            await callback.answer("🔄 Updating channel post with new settings...", show_alert=False)
+            async with CHECK_LOCK:
+                LAST_CHECK_TIMESTAMP = time.time()
+                try:
+                    res = await update_token_post(client, purge_dead=False)
+                    text, keyboard = build_settings_view()
+                    await callback.message.edit_text(
+                        f"{text}\n\n✅ <i>Post updated at {res.get('timestamp')}</i>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=keyboard,
+                    )
+                except Exception as e:
+                    await callback.message.reply_text(f"❌ Failed to apply settings: {e}")
+            return
+
+        if action.startswith("layout_"):
+            layout_key = action[len("layout_"):]
+            if layout_key in LAYOUT_LABELS:
+                cfg["token_layout"] = layout_key
+        elif action == "limit_inc":
+            vault["limit"] = int(vault.get("limit", DEFAULT_LIMIT)) + 1
+        elif action == "limit_dec":
+            vault["limit"] = max(1, int(vault.get("limit", DEFAULT_LIMIT)) - 1)
+        elif action.startswith("toggle_"):
+            toggle_key = action[len("toggle_"):]
+            if toggle_key in DEFAULT_SETTINGS and isinstance(DEFAULT_SETTINGS[toggle_key], bool):
+                cfg[toggle_key] = not bool(cfg.get(toggle_key, DEFAULT_SETTINGS[toggle_key]))
+
+        save_vault(vault)
+        text, keyboard = build_settings_view()
+        try:
+            await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        except Exception:
+            pass
+        await callback.answer("✅ Setting updated!")
         return
 
     chat = callback.message.chat if callback.message else None
@@ -1009,7 +1196,8 @@ async def scheduler_loop(client: Client):
             async with CHECK_LOCK:
                 LAST_CHECK_TIMESTAMP = time.time()
                 try:
-                    await update_token_post(client, purge_dead=False)
+                    auto_purge = bool(get_settings().get("auto_purge", False))
+                    await update_token_post(client, purge_dead=auto_purge)
                 except Exception as e:
                     print(f"[-] Scheduled auto-check failed: {e}")
 
@@ -1051,6 +1239,7 @@ async def main():
             BotCommand("deleteall", "Admin: Remove all tokens from post"),
             BotCommand("limit", "Admin: Set max tokens per region"),
             BotCommand("queue", "Admin: View standby tokens"),
+            BotCommand("settings", "Admin: Configure bot & layout settings"),
         ])
         print("[+] Bot commands menu updated in Telegram UI!")
     except Exception as e:
